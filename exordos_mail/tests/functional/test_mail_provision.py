@@ -15,6 +15,7 @@
 import uuid
 
 import pytest
+from bazooka import exceptions as bazooka_exc
 
 import exordos_mail.tests.functional.conftest as mail_conftest
 
@@ -110,7 +111,7 @@ class TestAccountCRUD:
 
 class TestInstanceROFields:
     def test_domain_read_only_after_create(self, mail_api_client, mail_instance_uuid):
-        with pytest.raises(Exception):  # noqa: B017 - API client exception varies by backend
+        with pytest.raises(bazooka_exc.BaseHTTPException):
             mail_api_client.update(
                 mail_conftest.MAIL_INSTANCES,
                 uuid=mail_instance_uuid,
@@ -137,7 +138,7 @@ class TestInstanceROFields:
             mail_conftest.MAIL_INSTANCES, uuid=mail_instance_uuid
         )
         old_size = instance.get("disk_size", 0)
-        with pytest.raises(Exception):  # noqa: B017 - API client exception varies by backend
+        with pytest.raises(bazooka_exc.BaseHTTPException):
             mail_api_client.update(
                 mail_conftest.MAIL_INSTANCES,
                 uuid=mail_instance_uuid,

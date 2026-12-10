@@ -19,14 +19,14 @@ also use systemd's own evaluator when available; this is not a VM boot test.
 """
 
 import os
+import pathlib
 import shlex
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = pathlib.Path(__file__).resolve().parents[3]
 AGENT = "exordos-metapaas-mail-agent"
 CONFIGURE = "exordos-metapaas-mail-configure"
 BOOTSTRAP = "exordos-bootstrap.service"
@@ -114,7 +114,7 @@ def test_mount_failure_does_not_block_recovery_agents(name: str) -> None:
 
 
 class BootstrapHarness:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: pathlib.Path) -> None:
         self.directory = directory
         self.call_log = directory / "calls.log"
         self.library = directory / "lib_bootstrap.sh"
@@ -196,7 +196,7 @@ touch "$TEST_STATE/configure-queued"
         }
 
     @staticmethod
-    def _command(path: Path, body: str) -> None:
+    def _command(path: pathlib.Path, body: str) -> None:
         path.write_text("#!/usr/bin/env bash\nset -eu\n" + body)
         path.chmod(0o755)
 
@@ -237,7 +237,7 @@ touch "$TEST_STATE/configure-queued"
 
 
 @pytest.fixture
-def bootstrap(tmp_path: Path) -> BootstrapHarness:
+def bootstrap(tmp_path: pathlib.Path) -> BootstrapHarness:
     return BootstrapHarness(tmp_path)
 
 
@@ -331,22 +331,22 @@ def test_mail_env_producer_hook_fails_and_recovers_in_base_render_consumer(
 ) -> None:
     import grp
     import pwd
+    import types
     import uuid
-    from types import SimpleNamespace
 
     from gcl_sdk.agents.universal.drivers import render
 
-    from exordos_mail.controlplane.infra.dm.models import MailInstance
+    from exordos_mail.controlplane.infra.dm import models
 
     if not shutil.which("systemd-analyze"):
         pytest.skip("systemd-analyze is needed for systemd assertion evaluation")
 
     # Use the real infra Config producer and the Render consumer installed in
     # the base agent, not the account-only MailCapabilityDriver.
-    instance = SimpleNamespace(
-        uuid=uuid.uuid4(), OnReloadFunc=MailInstance.OnReloadFunc
+    instance = types.SimpleNamespace(
+        uuid=uuid.uuid4(), OnReloadFunc=models.MailInstance.OnReloadFunc
     )
-    config = MailInstance._create_config(
+    config = models.MailInstance._create_config(
         instance, uuid.uuid4(), uuid.uuid4(), "MAIL_DOMAIN=example.com\n"
     )
     assert config.path == "/etc/exordos_metapaas/mail.env"
@@ -366,7 +366,7 @@ def test_mail_env_producer_hook_fails_and_recovers_in_base_render_consumer(
     assert bootstrap.run("migrate_to_persistent_restart").returncode == 37
     with pytest.raises(subprocess.CalledProcessError):
         rendered.dump_to_dp()
-    assert Path(rendered.path).read_text() == config.body.content
+    assert pathlib.Path(rendered.path).read_text() == config.body.content
     assert not (bootstrap.directory / "configured").exists()
 
     # Retry the unchanged payload after storage repair. Render must propagate

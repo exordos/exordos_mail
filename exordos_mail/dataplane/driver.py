@@ -17,7 +17,7 @@ import logging
 import os
 import re
 import subprocess
-from typing import ClassVar
+import typing
 
 from gcl_sdk.agents.universal import constants as c
 from gcl_sdk.agents.universal.drivers import meta
@@ -86,7 +86,7 @@ class MailInstance(meta.MetaDataPlaneModel):
     dkim_public_key = properties.property(ra_types.String(max_length=4096), default="")
     dkim_selector = properties.property(ra_types.String(max_length=255), default="")
 
-    _meta_fields: ClassVar[set[str]] = {"uuid", "name", "domain"}
+    _meta_fields: typing.ClassVar[set[str]] = {"uuid", "name", "domain"}
 
     def get_meta_model_fields(self) -> set[str] | None:
         return self._meta_fields
@@ -185,7 +185,7 @@ class MailCapabilityDriver(meta.MetaFileStorageAgentDriver):
 
     MAIL_META_PATH = os.path.join(c.WORK_DIR, "mail_meta.json")
 
-    __model_map__: ClassVar[dict[str, type]] = {
+    __model_map__: typing.ClassVar[dict[str, type]] = {
         "mail_instance_node": MailInstance,
     }
 

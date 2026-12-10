@@ -14,7 +14,7 @@
 
 import uuid
 
-from passlib.hash import sha512_crypt
+from passlib import hash
 
 from exordos_mail.controlplane.dm import models
 
@@ -69,12 +69,12 @@ class TestMailAccount:
         acc._derive_hash()
         assert acc.password == "s3cret"
         assert acc.password_hash.startswith("$6$")
-        assert sha512_crypt.verify("s3cret", acc.password_hash)
+        assert hash.sha512_crypt.verify("s3cret", acc.password_hash)
 
     def test_derive_hash_idempotent_when_unchanged(self) -> None:
         # An unchanged password must keep the same salted hash so the data
         # plane is not needlessly reprovisioned (and the EM does not re-apply).
-        acc = _account("s3cret", password_hash=sha512_crypt.hash("s3cret"))
+        acc = _account("s3cret", password_hash=hash.sha512_crypt.hash("s3cret"))
         # Simulate a load: the property is no longer dirty.
         acc.properties["password"].set_value_force("s3cret")
         original = acc.password_hash
@@ -82,7 +82,7 @@ class TestMailAccount:
         assert acc.password_hash == original
 
     def test_already_hashed_used_verbatim(self) -> None:
-        stored = sha512_crypt.hash("s3cret")
+        stored = hash.sha512_crypt.hash("s3cret")
         acc = _account(stored)
         acc._derive_hash()
         assert acc.password_hash == stored
