@@ -15,7 +15,7 @@
 import enum
 
 from gcl_sdk.agents.universal.dm import models as ua_models
-from passlib.hash import sha512_crypt as _sha512_crypt
+from passlib import hash
 from restalchemy.dm import filters as dm_filters
 from restalchemy.dm import models, properties, relationships, types
 from restalchemy.storage.sql import orm
@@ -140,7 +140,7 @@ class MailAccount(
         if not self.properties["password"].is_dirty() and self.password_hash:
             return
         pw = self.password
-        self.password_hash = pw if _is_crypt_hash(pw) else _sha512_crypt.hash(pw)
+        self.password_hash = pw if _is_crypt_hash(pw) else hash.sha512_crypt.hash(pw)
 
     def insert(self, session=None):
         self._derive_hash()
