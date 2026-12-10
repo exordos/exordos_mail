@@ -187,21 +187,14 @@ def test_user_project(core_client, test_user) -> dict:
     test project would mean re-creating all of those bindings; it is simpler
     to give the test user owner in the metapaas project for the session.
     """
-    existing = core_client.filter(
-        IAM_ROLE_BINDINGS,
-        role=OWNER_ROLE_UUID,
-        user=test_user["uuid"],
-        project=METAPAAS_PROJECT_ID,
-    )
+    binding = {
+        "role": f"/v1/iam/roles/{OWNER_ROLE_UUID}",
+        "user": f"/v1/iam/users/{test_user['uuid']}",
+        "project": f"/v1/iam/projects/{METAPAAS_PROJECT_ID}",
+    }
+    existing = core_client.filter(IAM_ROLE_BINDINGS, **binding)
     if not existing:
-        core_client.create(
-            IAM_ROLE_BINDINGS,
-            data={
-                "role": f"/v1/iam/roles/{OWNER_ROLE_UUID}",
-                "user": f"/v1/iam/users/{test_user['uuid']}",
-                "project": f"/v1/iam/projects/{METAPAAS_PROJECT_ID}",
-            },
-        )
+        core_client.create(IAM_ROLE_BINDINGS, data=binding)
     yield {"uuid": METAPAAS_PROJECT_ID}
     # Role binding cleanup is handled by user deletion in test_user teardown.
 
