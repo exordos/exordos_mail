@@ -43,11 +43,18 @@ TX_SERVICES = ("tx", "tx-auth", "tx-filter")
 MAILBOX_SERVICES = ("rx", "cyrus", "saslauthd", "rspamd", "valkey")
 
 
-def _mailbox_files() -> dict[str, str]:
+def _mailbox_files(accounts: dict, mailboxes: dict) -> dict[str, str]:
+    has_senders = any(
+        info["active"] for group in (accounts, mailboxes) for info in group.values()
+    )
     result = {}
     for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db"):
         data = (mailbox.STATE / name).read_bytes()
-        if not data:
+        if name == "senders":
+            # No active accounts means a real, empty map. Still hash its bytes.
+            if bool(data) != has_senders:
+                raise ValueError("Unexpected sender map state")
+        elif not data:
             raise ValueError(f"Empty mailbox file: {name}")
         result[name] = hashlib.sha256(data).hexdigest()
     return result
@@ -230,7 +237,11 @@ class MailInstance(meta.MetaDataPlaneModel):
                         passwd,
                         group="dovecot",
                     )
-                files = _mailbox_files() if self.mode == MailMode.MAILBOX.value else {}
+                files = (
+                    _mailbox_files(self.accounts, self.mailboxes)
+                    if self.mode == MailMode.MAILBOX.value
+                    else {}
+                )
                 mailbox.write_atomic(
                     target,
                     json.dumps(
@@ -297,9 +308,9 @@ class MailInstance(meta.MetaDataPlaneModel):
                 passwd = (mailbox.STATE / "tx.passwd").read_text()
                 if passwd != self._build_exim4_passwd(safe=True):
                     raise ValueError("SMTP map changed")
-            elif applied.get("files") != _mailbox_files():
+            elif applied.get("files") != _mailbox_files(self.accounts, self.mailboxes):
                 raise ValueError("Mailbox maps changed")
-        except (OSError, ValueError, AttributeError, TypeError) as exc:
+        except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
             raise driver_exc.InvalidDataPlaneObjectError(
                 obj={"uuid": str(self.uuid)}
             ) from exc

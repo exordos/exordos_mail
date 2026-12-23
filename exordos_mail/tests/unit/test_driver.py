@@ -228,42 +228,55 @@ def test_unified_agent_applies_only_the_configured_mode(
         instance.restore_from_dp()
 
 
-def test_mailbox_rx_starts_after_applying_recipients(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def mailbox_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     marker = tmp_path / "mode"
     marker.write_text("mailbox")
     monkeypatch.setattr(drv_module, "CONFIGURE_SCRIPT", marker)
     monkeypatch.setattr(drv_module, "MODE_FILE", marker)
     monkeypatch.setattr(drv_module, "CONFIGURE_LOCK", tmp_path / "lock")
-    monkeypatch.setattr(mailbox, "STATE", tmp_path)
-
-    def apply(*_args):
-        for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db"):
-            (tmp_path / name).write_bytes(b"expected data")
-
-    monkeypatch.setattr(mailbox, "apply", apply)
+    state = tmp_path / "control"
+    state.mkdir()
+    (state / "provision.hash").write_text("$6$fixture")
+    (tmp_path / "tx").mkdir()
+    (tmp_path / "tx/scheduler.hash").write_text("$6$scheduler")
+    monkeypatch.setattr(mailbox, "STATE", state)
+    monkeypatch.setattr(mailbox, "_ensure_inboxes", lambda _: None)
+    monkeypatch.setattr(mailbox.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=-1))
+    monkeypatch.setattr(mailbox.os, "fchown", lambda *_: None)
     called = []
 
     def start(args, **_kwargs):
+        if args[0] == "postmap":
+            Path(f"{args[1].removeprefix('hash:')}.db").write_bytes(b"map")
+            return
         if args[1] == "is-active":
-            assert (tmp_path / "target.json").is_file()
+            assert (state / "target.json").is_file()
             return SimpleNamespace(stdout="active\n" * (len(args) - 2))
-        assert (tmp_path / "recipients.db").is_file()
-        assert not (tmp_path / "target.json").exists()
+        assert (state / "recipients.db").is_file()
+        assert not (state / "target.json").exists()
         called.append(args)
 
     monkeypatch.setattr(drv_module.subprocess, "run", start)
     instance = drv_module.MailInstance(
         uuid=uuid4(), name="mail-test", domain="example.test", mode="mailbox"
     )
+    return instance, state, called
+
+
+def test_mailbox_rx_starts_after_applying_recipients(mailbox_node, monkeypatch):
+    instance, state, called = mailbox_node
     instance.dump_to_dp()
     assert called == [["systemctl", "reload-or-restart", "exordos-mail-rx.service"]]
-    assert (tmp_path / "target.json").is_file()
+    assert (state / "target.json").is_file()
+
+    assert (state / "senders").read_bytes() == b""
+    instance.restore_from_dp()
+    assert instance.status == "ACTIVE"
 
     for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db", "target.json"):
         for damage in (None, b"wrong content"):
-            path = tmp_path / name
+            path = state / name
             if damage is None:
                 path.unlink()
             else:
@@ -275,13 +288,37 @@ def test_mailbox_rx_starts_after_applying_recipients(
             instance.restore_from_dp()
 
     def partial(*_args):
-        (tmp_path / "imap.passwd").write_bytes(b"partial")
+        (state / "imap.passwd").write_bytes(b"partial")
         raise OSError("postmap failed")
 
     monkeypatch.setattr(mailbox, "apply", partial)
     with pytest.raises(OSError):
         instance.update_on_dp()
-    assert not (tmp_path / "target.json").exists()
+    assert not (state / "target.json").exists()
+    with pytest.raises(InvalidDataPlaneObjectError):
+        instance.restore_from_dp()
+
+
+@pytest.mark.parametrize("source", ["accounts", "mailboxes"])
+def test_empty_senders_requires_no_active_identity(mailbox_node, source):
+    instance, state, _ = mailbox_node
+    setattr(
+        instance,
+        source,
+        {"alice": {"active": True, "password_hash": "$6$alice", "aliases": []}},
+    )
+    instance.update_on_dp()
+    assert (state / "senders").read_bytes()
+    for damage in (b"wrong sender", b""):
+        (state / "senders").write_bytes(damage)
+        with pytest.raises(InvalidDataPlaneObjectError):
+            instance.restore_from_dp()
+    getattr(instance, source)["alice"]["active"] = False
+    instance.update_on_dp()
+    assert (state / "senders").read_bytes() == b""
+    instance.restore_from_dp()
+    assert instance.status == "ACTIVE"
+    (state / "senders").unlink()
     with pytest.raises(InvalidDataPlaneObjectError):
         instance.restore_from_dp()
 
