@@ -98,6 +98,13 @@ class CoreInfraBuilder(builder.CoreInfraBuilder):
         if installed_image != instance.version.image:
             # Keep the old root and its mail configuration until the node has
             # confirmed its durable state is ready for an image replacement.
+            instance.status = sdk_c.InstanceStatus.IN_PROGRESS.value
+            if (
+                nodeset_actual is not None
+                and nodeset_actual.status == sdk_c.InstanceStatus.ERROR.value
+            ):
+                instance.status = sdk_c.InstanceStatus.ERROR.value
+                return infra.targets()
             if nodeset_actual is None or not nodeset_actual.nodes:
                 return infra.targets()
             # Do not quiesce Exim until the new login map can represent every account.
@@ -106,14 +113,20 @@ class CoreInfraBuilder(builder.CoreInfraBuilder):
                 instance.create_upgrade_check(sys_uuid.UUID(node), self._project_id)
                 for node in nodeset_actual.nodes
             ]
-            ready = {
-                actual.uuid
+            reported = {
+                actual.uuid: actual.status
                 for target, actual in infra.infra_objects
-                if target.get_resource_kind() == CONFIG_KIND
-                and actual is not None
-                and actual.status == sdk_c.InstanceStatus.ACTIVE.value
+                if target.get_resource_kind() == CONFIG_KIND and actual is not None
             }
-            if not all(check.uuid in ready for check in checks):
+            if any(
+                reported.get(check.uuid) == sdk_c.InstanceStatus.ERROR.value
+                for check in checks
+            ):
+                instance.status = sdk_c.InstanceStatus.ERROR.value
+            if not all(
+                reported.get(check.uuid) == sdk_c.InstanceStatus.ACTIVE.value
+                for check in checks
+            ):
                 keep = [
                     target
                     for target in infra.targets()

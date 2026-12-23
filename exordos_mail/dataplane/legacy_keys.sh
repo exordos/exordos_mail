@@ -47,49 +47,11 @@ no_active_exim() {
     done
 }
 
-# Recovery is an explicit operation on the fenced, original root. A local
-# timeout cannot determine whether Core has already started another VM.
-restore_root() {
-    local service
-    if [[ "${1:-}" != --replacement-cancelled ]] ||
-        compgen -G '/run/exordos-mail-upgrade-*' >/dev/null ||
-        [[ -e /persist/mail/tx/postfix ]]; then
-        echo 'Cancel replacement, withdraw the Core check and fence the new root first' >&2
-        return 1
-    fi
-    for service in postfix.service exordos-mail-rx.service exordos-mail-tx.service; do
-        if [[ "$service" != "$unit" ]] && systemctl is-active --quiet "$service"; then
-            echo "Refusing recovery while $service is running" >&2
-            return 1
-        fi
-    done
-    [[ -f "$marker" ]] || { echo 'No pending Exim recovery' >&2; return 1; }
-    if [[ -e "$guard" ]]; then
-        grep -Fxq "ConditionPathExists=!$guard" "$guard" || return 1
-    fi
-    if [[ -e "$held_binary" ]]; then
-        [[ ! -e "$binary" ]] || return 1
-        mv -T -- "$held_binary" "$binary"
-    fi
-    [[ -x "$binary" ]] || return 1
-    if [[ -e "$guard" ]]; then unlink "$guard"; fi
-    systemctl daemon-reload
-    if [[ "$(cat "$marker")" == true ]]; then
-        systemctl start "$unit"
-        systemctl is-active --quiet "$unit"
-    fi
-    unlink "$marker"
-}
-
 prepare_root() {
     local unit count guard binary held_binary created_guard=false was_running=false moved_binary=false
-    local marker
     local -a exim
     mountpoint -q /persist
-    if [[ -f /usr/local/share/exordos-mail/postfix-tx.cf ]]; then
-        [[ "$1" == prepare-root ]] || return 1
-        return 0
-    fi
+    if [[ -f /usr/local/share/exordos-mail/postfix-tx.cf ]]; then return; fi
     exec 8>/run/lock/exordos-mail-legacy-upgrade.lock
     flock 8
     if [[ -x /usr/sbin/exim4 || -x /usr/sbin/.exordos-mail-upgrade/exim4 ]]; then
@@ -106,12 +68,6 @@ prepare_root() {
     fi
 
     held_binary="${binary%/*}/.exordos-mail-upgrade/exim4"
-    guard="/etc/systemd/system/$unit.d/90-exordos-postfix-upgrade.conf"
-    marker="/etc/systemd/system/$unit.d/.exordos-mail-was-running"
-    if [[ "$1" == restore-root ]]; then
-        restore_root "${2:-}"
-        return
-    fi
     if [[ ! -e "$binary" ]]; then exim[0]=$held_binary; fi
     import_keys /etc/exim4 /persist/mail
     count=$("${exim[@]}" -bpc)
@@ -123,12 +79,9 @@ prepare_root() {
     # The hypervisor can restart the VM as soon as the agent reports readiness.
     sync -f /persist/mail
     if systemctl is-active --quiet "$unit"; then was_running=true; fi
-    install -d -m 0755 "${guard%/*}"
-    if [[ ! -f "$marker" ]]; then
-        printf '%s\n' "$was_running" >"$marker.new"
-        mv -T -- "$marker.new" "$marker"
-    fi
+    guard="/etc/systemd/system/$unit.d/90-exordos-postfix-upgrade.conf"
     if [[ ! -e "$guard" ]]; then
+        install -d -m 0755 "${guard%/*}"
         printf '[Unit]\nConditionPathExists=!%s\n' "$guard" >"$guard"
         created_guard=true
     fi
@@ -151,13 +104,12 @@ prepare_root() {
         unlink "$guard"
         systemctl daemon-reload
         if [[ "$was_running" == true ]]; then systemctl start "$unit"; fi
-        unlink "$marker"
     fi
     return 1
 }
 
 case "${1:-}" in
     import) import_keys "$2" "$3" ;;
-    prepare-root|restore-root) prepare_root "$@" ;;
-    *) printf 'Usage: %s import SOURCE STATE | prepare-root | restore-root --replacement-cancelled\n' "$0" >&2; exit 2 ;;
+    prepare-root) prepare_root ;;
+    *) printf 'Usage: %s import SOURCE STATE | prepare-root\n' "$0" >&2; exit 2 ;;
 esac

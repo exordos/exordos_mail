@@ -124,26 +124,3 @@ the existing trust entries on MX nodes and clients. The preparation
 command keeps the certificates currently served by RX and TX. After the
 update, verify the new chain and remove legacy trust entries after the
 old certificates leave service.
-
-## Cancel a prepared Exim upgrade
-
-Resolve invalid or duplicate SMTP logins before upgrading. Logins are
-case-insensitive ASCII local names without whitespace, colon or @. Check
-disabled accounts too. Do not rotate Exim keys between preparation and cutover.
-
-After preparation the old server stays offline until replacement. To cancel:
-
-1. Cancel the image change in Core and restore the old desired image. Wait
-   until the upgrade check is withdrawn and no replacement job is pending.
-2. Fence any replacement VM. Confirm the original VM alone owns the data
-   volume and SMTP addresses. A timer on the old VM cannot verify this.
-3. On the original root, run the script from this release as root:
-
-   ```bash
-   bash exordos_mail/dataplane/legacy_keys.sh restore-root --replacement-cancelled
-   ```
-
-The command restores local submission and restarts Exim only if it was
-running before preparation. Check SMTP and the queue. If the upgrade check
-remains or a Postfix queue exists, stop and reconcile the VM and storage
-state in Core. Do not remove the queue or override the guard.
