@@ -220,6 +220,7 @@ def test_unified_agent_applies_only_the_configured_mode(
         public_key
     )
     instance.restore_from_dp()
+    assert instance.to_ua_resource("mail_instance_node").value["unified_ready"] is True
     assert instance.status == "ACTIVE"
 
     (tmp_path / "tx.passwd").unlink()

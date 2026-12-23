@@ -286,6 +286,7 @@ def test_new_image_reports_active_with_dkim_identity(
 
     actual.dkim_public_key = "v=DKIM1; k=rsa; p=fixture"
     actual.dkim_selector = "platform"
+    actual.unified_ready = True
     MailInstanceBuilder._sync_from_actuals(None, instance, collection)
     assert instance.status == "ACTIVE"
     assert instance.dkim_public_key == actual.dkim_public_key
@@ -388,8 +389,10 @@ def test_root_upgrade_waits_for_data_plane_preparation(
     assert instance.status == "ERROR"
 
     actual.status = "ACTIVE"
+    MailInstanceBuilder._sync_from_actuals(None, instance, collection)
+    assert instance.status == "ERROR"
     new_agent = SimpleNamespace(
-        mode="smtp_only", status="ACTIVE", dkim_public_key="new"
+        mode="smtp_only", status="ACTIVE", dkim_public_key="new", unified_ready=True
     )
     MailInstanceBuilder._sync_from_actuals(
         None, instance, SimpleNamespace(actuals=lambda: (new_agent,))

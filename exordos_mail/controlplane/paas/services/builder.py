@@ -132,7 +132,8 @@ class MailInstanceBuilder(PaaSBuilder):
                 if (
                     observed_status == MailStatus.ACTIVE.value
                     and instance.version.supports_mailbox
-                    and not pubkey
+                    # A cached Exim report may have both ACTIVE and a DKIM key.
+                    and (not pubkey or not getattr(actual, "unified_ready", False))
                 ):
                     if instance.status == MailStatus.ACTIVE.value:
                         instance.status = MailStatus.IN_PROGRESS.value

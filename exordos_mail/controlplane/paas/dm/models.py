@@ -44,6 +44,7 @@ class MailInstanceNode(
     # DKIM facts reported back from the data plane (read-only outputs). Kept
     # out of the target fields so they don't drive reconciliation; surfaced to
     # the user-facing MailInstance by the builder.
+    unified_ready = properties.property(ra_types.Boolean(), default=False)
     dkim_public_key = properties.property(ra_types.String(max_length=4096), default="")
     dkim_selector = properties.property(ra_types.String(max_length=255), default="")
 
