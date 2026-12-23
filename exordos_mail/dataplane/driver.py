@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ from gcl_sdk.infra import constants as pc
 from restalchemy.dm import properties
 from restalchemy.dm import types as ra_types
 
-from exordos_mail import constants
+from exordos_mail import constants, smtp
 from exordos_mail.controlplane.dm.models import MAIL_MODES, MailMode
 from exordos_mail.dataplane import mailbox
 
@@ -40,6 +41,16 @@ CONFIGURE_LOCK = Path("/run/lock/exordos-mail-configure.lock")
 CONFIGURE_SERVICE = "exordos-metapaas-mail-configure.service"
 TX_SERVICES = ("tx", "tx-auth", "tx-filter")
 MAILBOX_SERVICES = ("rx", "cyrus", "saslauthd", "rspamd", "valkey")
+
+
+def _mailbox_files() -> dict[str, str]:
+    result = {}
+    for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db"):
+        data = (mailbox.STATE / name).read_bytes()
+        if not data:
+            raise ValueError(f"Empty mailbox file: {name}")
+        result[name] = hashlib.sha256(data).hexdigest()
+    return result
 
 
 def _write_file_atomic(path: str, content: str) -> bool:
@@ -117,23 +128,18 @@ class MailInstance(meta.MetaDataPlaneModel):
 
     def _build_exim4_passwd(self, *, safe: bool = False) -> str:
         lines = []
-        seen = set()
+        if safe:
+            smtp.validate_logins(
+                (name, info.get("password_hash", ""))
+                for name, info in self.accounts.items()
+            )
         for username, info in self.accounts.items():
             if not info.get("active", True):
                 continue
             password_hash = self._strip_dovecot_prefix(info.get("password_hash", ""))
-            if safe and (
-                not re.fullmatch(r"[^:\s]+", username)
-                or not re.fullmatch(r"[^:\s]+", password_hash)
-            ):
-                # Malformed legacy entries have no usable login.
-                continue
             login = f"{username}@{self.domain}"
             if safe:
                 login = login.lower()
-                if login in seen:
-                    continue
-                seen.add(login)
             lines.append(f"{login}:{password_hash}")
         return "\n".join(lines) + "\n" if lines else ""
 
@@ -203,6 +209,7 @@ class MailInstance(meta.MetaDataPlaneModel):
 
     def dump_to_dp(self) -> None:
         if CONFIGURE_SCRIPT.exists():
+            passwd = self._build_exim4_passwd(safe=True)
             self._require_configured_mode(retry=True)
             with CONFIGURE_LOCK.open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -219,14 +226,16 @@ class MailInstance(meta.MetaDataPlaneModel):
                 else:
                     mailbox.write_atomic(
                         mailbox.STATE / "tx.passwd",
-                        self._build_exim4_passwd(safe=True),
+                        passwd,
                         group="dovecot",
                     )
+                files = _mailbox_files() if self.mode == MailMode.MAILBOX.value else {}
                 mailbox.write_atomic(
                     target,
                     json.dumps(
                         {
                             "format": mailbox.TARGET_FORMAT,
+                            "files": files,
                             "mode": self.mode,
                             "accounts": self.accounts,
                             "mailboxes": self.mailboxes,
@@ -273,33 +282,26 @@ class MailInstance(meta.MetaDataPlaneModel):
         snapshot = mailbox.STATE / "target.json"
         try:
             applied = json.loads(snapshot.read_text())
-        except FileNotFoundError:
-            applied = {}
-        if (
-            applied.get("format") != mailbox.TARGET_FORMAT
-            or applied.get("mode") != self.mode
-        ):
-            raise driver_exc.InvalidDataPlaneObjectError(obj={"uuid": str(self.uuid)})
-        self.accounts = applied["accounts"]
-        self.mailboxes = applied["mailboxes"]
-        if self.mode == MailMode.SMTP_ONLY.value:
-            try:
+            if (
+                not isinstance(applied, dict)
+                or applied.get("format") != mailbox.TARGET_FORMAT
+                or applied.get("mode") != self.mode
+                or not isinstance(applied.get("accounts"), dict)
+                or not isinstance(applied.get("mailboxes"), dict)
+            ):
+                raise ValueError("Invalid snapshot")
+            self.accounts = applied["accounts"]
+            self.mailboxes = applied["mailboxes"]
+            if self.mode == MailMode.SMTP_ONLY.value:
                 passwd = (mailbox.STATE / "tx.passwd").read_text()
-            except FileNotFoundError:
-                passwd = None
-            if passwd != self._build_exim4_passwd(safe=True):
-                raise driver_exc.InvalidDataPlaneObjectError(
-                    obj={"uuid": str(self.uuid)}
-                )
-        else:
-            try:
-                map_size = (mailbox.STATE / "recipients.db").stat().st_size
-            except FileNotFoundError:
-                map_size = 0
-            if not map_size:
-                raise driver_exc.InvalidDataPlaneObjectError(
-                    obj={"uuid": str(self.uuid)}
-                )
+                if passwd != self._build_exim4_passwd(safe=True):
+                    raise ValueError("SMTP map changed")
+            elif applied.get("files") != _mailbox_files():
+                raise ValueError("Mailbox maps changed")
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            raise driver_exc.InvalidDataPlaneObjectError(
+                obj={"uuid": str(self.uuid)}
+            ) from exc
         units = (
             (*TX_SERVICES, *MAILBOX_SERVICES)
             if self.mode == MailMode.MAILBOX.value

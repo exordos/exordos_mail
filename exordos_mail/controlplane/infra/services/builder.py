@@ -100,6 +100,8 @@ class CoreInfraBuilder(builder.CoreInfraBuilder):
             # confirmed its durable state is ready for an image replacement.
             if nodeset_actual is None or not nodeset_actual.nodes:
                 return infra.targets()
+            # Do not quiesce Exim until the new login map can represent every account.
+            instance.validate_smtp_accounts()
             checks = [
                 instance.create_upgrade_check(sys_uuid.UUID(node), self._project_id)
                 for node in nodeset_actual.nodes

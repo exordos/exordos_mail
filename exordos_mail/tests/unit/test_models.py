@@ -178,6 +178,10 @@ class TestMailbox:
         assert stale.active is False
         assert stale.aliases == ["support"]
 
+        stale.owner_user_uuid = uuid.uuid4()
+        with pytest.raises(models.MailValidationError, match="owner"):
+            stale._prepare_save(session=None)
+
 
 class TestMailAccount:
     def test_tablename(self) -> None:
@@ -238,6 +242,9 @@ class TestMailAccount:
         monkeypatch.setattr(
             models.orm.SQLStorableMixin, "update", lambda *args, **kwargs: None
         )
+        monkeypatch.setattr(
+            models.MailInstance, "get_accounts", lambda *a, **kw: [current]
+        )
         stale.password = "new-password"
 
         stale.update()
@@ -280,7 +287,9 @@ def test_new_image_reports_active_with_dkim_identity(
     assert instance.dkim_selector == actual.dkim_selector
 
 
-def test_root_upgrade_waits_for_data_plane_preparation() -> None:
+def test_root_upgrade_waits_for_data_plane_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     instance = _account("secret").instance
     instance = infra_models.MailInstance.restore(
         **{name: prop.value for name, prop in instance.properties.items()}
@@ -304,6 +313,19 @@ def test_root_upgrade_waits_for_data_plane_preparation() -> None:
     )
     nodeset_pair = InfraResourcePair(target, actual)
 
+    accounts = [
+        SimpleNamespace(username=name, password_hash="$6$fixture")
+        for name in ("Alice", "alice")
+    ]
+    monkeypatch.setattr(
+        infra_models.MailInstance, "get_accounts", lambda *a, **kw: accounts
+    )
+    with pytest.raises(models.MailValidationError, match="Duplicate SMTP"):
+        CoreInfraBuilder.actualize_infra(
+            builder, instance, InfraCollection((nodeset_pair,))
+        )
+    assert target.disk_spec.disks[0]["image"] == old_image
+    accounts.pop()
     waiting = CoreInfraBuilder.actualize_infra(
         builder, instance, InfraCollection((nodeset_pair,))
     )

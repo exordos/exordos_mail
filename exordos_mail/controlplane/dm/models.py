@@ -22,6 +22,7 @@ from restalchemy.dm import filters as dm_filters
 from restalchemy.dm import models, properties, relationships, types
 from restalchemy.storage.sql import orm
 
+from exordos_mail import smtp
 from exordos_mail import utils as u
 
 
@@ -230,6 +231,19 @@ class MailInstance(
             self.update_dm(changes)
             return super().update(session=txn, force=force)
 
+    def validate_smtp_accounts(self, session=None, candidate=None):
+        entries = [
+            (account.username, account.password_hash)
+            for account in self.get_accounts(session=session)
+            if candidate is None or account.uuid != candidate.uuid
+        ]
+        if candidate is not None:
+            entries.append((candidate.username, candidate.password_hash))
+        try:
+            smtp.validate_logins(entries)
+        except ValueError as exc:
+            raise MailValidationError(reason=str(exc)) from exc
+
     def _validate_mailbox_accounts(self, session):
         for account in self.get_accounts(session=session):
             verifier = account.password_hash
@@ -312,6 +326,7 @@ class MailAccount(
         with self._get_engine().session_manager(session=session) as txn:
             parent = self._lock_parent(txn)
             self._derive_hash(parent.mode)
+            parent.validate_smtp_accounts(txn, self)
             if parent.project_id != self.project_id:
                 raise MailValidationError(
                     reason="An SMTP account requires a parent in the same project"
@@ -345,6 +360,7 @@ class MailAccount(
             self.properties = current.properties
             self.update_dm(changes)
             self._derive_hash(parent.mode)
+            parent.validate_smtp_accounts(txn, self)
             if self.is_dirty() or force:
                 super().update(session=txn, force=force)
                 parent.update(session=txn, force=True)
@@ -408,8 +424,12 @@ class Mailbox(
             (mailbox for mailbox in mailboxes if mailbox.uuid == self.uuid), None
         )
         if previous is not None:
+            if self.owner_user_uuid != previous.owner_user_uuid:
+                raise MailValidationError(
+                    reason="Mailbox owner changed or requires transfer"
+                )
             # The ORM writes the whole row. Preserve fields omitted by this update.
-            for name in ("owner_user_uuid", "active", "aliases"):
+            for name in ("active", "aliases"):
                 if not self.properties[name].is_dirty():
                     setattr(self, name, getattr(previous, name))
         names = [self.local_part, *self.aliases]
@@ -457,6 +477,34 @@ class Mailbox(
             )
             super().update(session=txn, force=True)
             instance.update(session=txn, force=True)
+
+    def transfer(self, owner, password, keep_password):
+        """Called only by the project-scoped transfer action on a freshly read mailbox."""
+        if type(keep_password) is not bool or (keep_password and password is not None):
+            raise MailValidationError(
+                reason="Choose a new password or explicitly keep it"
+            )
+        if not keep_password and (
+            not isinstance(password, str)
+            or not 1 <= len(password) <= 1024
+            or "\x00" in password
+        ):
+            raise MailValidationError(reason="A new mailbox password is required")
+        with self._get_engine().session_manager() as txn:
+            instance, current = self._prepare_save(txn)
+            if current is None or owner == current.owner_user_uuid:
+                raise MailValidationError(
+                    reason="A different mailbox owner is required"
+                )
+            if not keep_password:
+                if _sha512_crypt.verify(password, current.password_hash):
+                    raise MailValidationError(reason="Choose a different password")
+                current.password_hash = _sha512_crypt.hash(password)
+                current.status = MailStatus.IN_PROGRESS.value
+            current.owner_user_uuid = owner
+            orm.SQLStorableMixin.update(current, session=txn, force=True)
+            instance.update(session=txn, force=True)
+            return current
 
     @classmethod
     def record_applied(cls, instance, observed: dict) -> None:

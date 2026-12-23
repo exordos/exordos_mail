@@ -23,7 +23,12 @@ class MailAccountRoute(routes.Route):
     __controller__ = controllers.MailAccountController
 
 
+class TransferAction(routes.Action):
+    __controller__ = controllers.MailboxController
+
+
 class MailboxRoute(routes.Route):
+    transfer = routes.action(TransferAction, invoke=True)
     __controller__ = controllers.MailboxController
     __allow_methods__: ClassVar[list[str]] = [
         routes.GET,

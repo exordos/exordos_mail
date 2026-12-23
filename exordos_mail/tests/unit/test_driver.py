@@ -50,7 +50,8 @@ def test_calendar_submission_limits_senders_to_active_mailboxes(
     monkeypatch.setattr(mailbox.os, "fchown", lambda *_: None)
 
     def postmap(args: list[str], **_kwargs) -> None:
-        Path(f"{args[1].removeprefix('hash:')}.db").touch()
+        source = Path(args[1].removeprefix("hash:"))
+        Path(f"{source}.db").write_bytes(source.read_bytes())
 
     monkeypatch.setattr(mailbox.subprocess, "run", postmap)
     mailbox.apply(
@@ -70,6 +71,25 @@ def test_calendar_submission_limits_senders_to_active_mailboxes(
         "calendar-scheduler:alice@example.test : support@example.test"
         in (state / "senders").read_text().splitlines()
     )
+
+    before = {path: path.read_bytes() for path in state.iterdir()}
+
+    def fail_postmap(*_args, **_kwargs):
+        raise OSError("map build failed")
+
+    new_boxes = {
+        "alice": {"active": True, "aliases": ["sales"], "password_hash": "$6$new"}
+    }
+    monkeypatch.setattr(mailbox.subprocess, "run", fail_postmap)
+    with pytest.raises(OSError, match="map build failed"):
+        mailbox.apply("example.test", {}, new_boxes)
+    assert {path: path.read_bytes() for path in state.iterdir()} == before
+
+    monkeypatch.setattr(mailbox.subprocess, "run", postmap)
+    mailbox.apply("example.test", {}, new_boxes)
+    for name in ("senders", "recipients.db"):
+        assert "support@example.test" not in (state / name).read_text()
+        assert "sales@example.test" in (state / name).read_text()
 
 
 class _Stub:
@@ -216,11 +236,12 @@ def test_mailbox_rx_starts_after_applying_recipients(
     monkeypatch.setattr(drv_module, "MODE_FILE", marker)
     monkeypatch.setattr(drv_module, "CONFIGURE_LOCK", tmp_path / "lock")
     monkeypatch.setattr(mailbox, "STATE", tmp_path)
-    monkeypatch.setattr(
-        mailbox,
-        "apply",
-        lambda *_: (tmp_path / "recipients.db").write_bytes(b"recipient map"),
-    )
+
+    def apply(*_args):
+        for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db"):
+            (tmp_path / name).write_bytes(b"expected data")
+
+    monkeypatch.setattr(mailbox, "apply", apply)
     called = []
 
     def start(args, **_kwargs):
@@ -239,6 +260,46 @@ def test_mailbox_rx_starts_after_applying_recipients(
     assert called == [["systemctl", "reload-or-restart", "exordos-mail-rx.service"]]
     assert (tmp_path / "target.json").is_file()
 
-    (tmp_path / "recipients.db").unlink()
+    for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db", "target.json"):
+        for damage in (None, b"wrong content"):
+            path = tmp_path / name
+            if damage is None:
+                path.unlink()
+            else:
+                path.write_bytes(damage)
+            with pytest.raises(InvalidDataPlaneObjectError):
+                instance.restore_from_dp()
+            instance.update_on_dp()
+            assert instance.status == "ACTIVE"
+            instance.restore_from_dp()
+
+    def partial(*_args):
+        (tmp_path / "imap.passwd").write_bytes(b"partial")
+        raise OSError("postmap failed")
+
+    monkeypatch.setattr(mailbox, "apply", partial)
+    with pytest.raises(OSError):
+        instance.update_on_dp()
+    assert not (tmp_path / "target.json").exists()
     with pytest.raises(InvalidDataPlaneObjectError):
         instance.restore_from_dp()
+
+
+@pytest.mark.parametrize("names", [("Alice", "alice"), ("a:b",), ("a b",), ("a@b",)])
+def test_bad_login_does_not_replace_running_config(names, tmp_path, monkeypatch):
+    marker = tmp_path / "mode"
+    marker.write_text("smtp_only")
+    monkeypatch.setattr(drv_module, "CONFIGURE_SCRIPT", marker)
+    monkeypatch.setattr(drv_module, "MODE_FILE", marker)
+    monkeypatch.setattr(mailbox, "STATE", tmp_path)
+    snapshot = tmp_path / "target.json"
+    snapshot.write_text("existing")
+    instance = drv_module.MailInstance(
+        uuid=uuid4(),
+        name="mail-test",
+        domain="example.test",
+        accounts={name: {"password_hash": "$6$fixture"} for name in names},
+    )
+    with pytest.raises(ValueError, match="SMTP login"):
+        instance.dump_to_dp()
+    assert snapshot.read_text() == "existing"
