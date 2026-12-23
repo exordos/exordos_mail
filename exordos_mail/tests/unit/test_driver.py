@@ -50,7 +50,8 @@ def test_calendar_submission_limits_senders_to_active_mailboxes(
     monkeypatch.setattr(mailbox.os, "fchown", lambda *_: None)
 
     def postmap(args: list[str], **_kwargs) -> None:
-        Path(f"{args[1].removeprefix('hash:')}.db").touch()
+        source = Path(args[1].removeprefix("hash:"))
+        Path(f"{source}.db").write_bytes(source.read_bytes())
 
     monkeypatch.setattr(mailbox.subprocess, "run", postmap)
     mailbox.apply(
@@ -70,6 +71,25 @@ def test_calendar_submission_limits_senders_to_active_mailboxes(
         "calendar-scheduler:alice@example.test : support@example.test"
         in (state / "senders").read_text().splitlines()
     )
+
+    before = {path: path.read_bytes() for path in state.iterdir()}
+
+    def fail_postmap(*_args, **_kwargs):
+        raise OSError("map build failed")
+
+    new_boxes = {
+        "alice": {"active": True, "aliases": ["sales"], "password_hash": "$6$new"}
+    }
+    monkeypatch.setattr(mailbox.subprocess, "run", fail_postmap)
+    with pytest.raises(OSError, match="map build failed"):
+        mailbox.apply("example.test", {}, new_boxes)
+    assert {path: path.read_bytes() for path in state.iterdir()} == before
+
+    monkeypatch.setattr(mailbox.subprocess, "run", postmap)
+    mailbox.apply("example.test", {}, new_boxes)
+    for name in ("senders", "recipients.db"):
+        assert "support@example.test" not in (state / name).read_text()
+        assert "sales@example.test" in (state / name).read_text()
 
 
 class _Stub:
@@ -200,6 +220,7 @@ def test_unified_agent_applies_only_the_configured_mode(
         public_key
     )
     instance.restore_from_dp()
+    assert instance.to_ua_resource("mail_instance_node").value["unified_ready"] is True
     assert instance.status == "ACTIVE"
 
     (tmp_path / "tx.passwd").unlink()
@@ -207,38 +228,116 @@ def test_unified_agent_applies_only_the_configured_mode(
         instance.restore_from_dp()
 
 
-def test_mailbox_rx_starts_after_applying_recipients(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def mailbox_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     marker = tmp_path / "mode"
     marker.write_text("mailbox")
     monkeypatch.setattr(drv_module, "CONFIGURE_SCRIPT", marker)
     monkeypatch.setattr(drv_module, "MODE_FILE", marker)
     monkeypatch.setattr(drv_module, "CONFIGURE_LOCK", tmp_path / "lock")
-    monkeypatch.setattr(mailbox, "STATE", tmp_path)
-    monkeypatch.setattr(
-        mailbox,
-        "apply",
-        lambda *_: (tmp_path / "recipients.db").write_bytes(b"recipient map"),
-    )
+    state = tmp_path / "control"
+    state.mkdir()
+    (state / "provision.hash").write_text("$6$fixture")
+    (tmp_path / "tx").mkdir()
+    (tmp_path / "tx/scheduler.hash").write_text("$6$scheduler")
+    monkeypatch.setattr(mailbox, "STATE", state)
+    monkeypatch.setattr(mailbox, "_ensure_inboxes", lambda _: None)
+    monkeypatch.setattr(mailbox.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=-1))
+    monkeypatch.setattr(mailbox.os, "fchown", lambda *_: None)
     called = []
 
     def start(args, **_kwargs):
+        if args[0] == "postmap":
+            Path(f"{args[1].removeprefix('hash:')}.db").write_bytes(b"map")
+            return
         if args[1] == "is-active":
-            assert (tmp_path / "target.json").is_file()
+            assert (state / "target.json").is_file()
             return SimpleNamespace(stdout="active\n" * (len(args) - 2))
-        assert (tmp_path / "recipients.db").is_file()
-        assert not (tmp_path / "target.json").exists()
+        assert (state / "recipients.db").is_file()
+        assert not (state / "target.json").exists()
         called.append(args)
 
     monkeypatch.setattr(drv_module.subprocess, "run", start)
     instance = drv_module.MailInstance(
         uuid=uuid4(), name="mail-test", domain="example.test", mode="mailbox"
     )
+    return instance, state, called
+
+
+def test_mailbox_rx_starts_after_applying_recipients(mailbox_node, monkeypatch):
+    instance, state, called = mailbox_node
     instance.dump_to_dp()
     assert called == [["systemctl", "reload-or-restart", "exordos-mail-rx.service"]]
-    assert (tmp_path / "target.json").is_file()
+    assert (state / "target.json").is_file()
 
-    (tmp_path / "recipients.db").unlink()
+    assert (state / "senders").read_bytes() == b""
+    instance.restore_from_dp()
+    assert instance.status == "ACTIVE"
+
+    for name in ("imap.passwd", "tx.passwd", "senders", "recipients.db", "target.json"):
+        for damage in (None, b"wrong content"):
+            path = state / name
+            if damage is None:
+                path.unlink()
+            else:
+                path.write_bytes(damage)
+            with pytest.raises(InvalidDataPlaneObjectError):
+                instance.restore_from_dp()
+            instance.update_on_dp()
+            assert instance.status == "ACTIVE"
+            instance.restore_from_dp()
+
+    def partial(*_args):
+        (state / "imap.passwd").write_bytes(b"partial")
+        raise OSError("postmap failed")
+
+    monkeypatch.setattr(mailbox, "apply", partial)
+    with pytest.raises(OSError):
+        instance.update_on_dp()
+    assert not (state / "target.json").exists()
     with pytest.raises(InvalidDataPlaneObjectError):
         instance.restore_from_dp()
+
+
+@pytest.mark.parametrize("source", ["accounts", "mailboxes"])
+def test_empty_senders_requires_no_active_identity(mailbox_node, source):
+    instance, state, _ = mailbox_node
+    setattr(
+        instance,
+        source,
+        {"alice": {"active": True, "password_hash": "$6$alice", "aliases": []}},
+    )
+    instance.update_on_dp()
+    assert (state / "senders").read_bytes()
+    for damage in (b"wrong sender", b""):
+        (state / "senders").write_bytes(damage)
+        with pytest.raises(InvalidDataPlaneObjectError):
+            instance.restore_from_dp()
+    getattr(instance, source)["alice"]["active"] = False
+    instance.update_on_dp()
+    assert (state / "senders").read_bytes() == b""
+    instance.restore_from_dp()
+    assert instance.status == "ACTIVE"
+    (state / "senders").unlink()
+    with pytest.raises(InvalidDataPlaneObjectError):
+        instance.restore_from_dp()
+
+
+@pytest.mark.parametrize("names", [("Alice", "alice"), ("a:b",), ("a b",), ("a@b",)])
+def test_bad_login_does_not_replace_running_config(names, tmp_path, monkeypatch):
+    marker = tmp_path / "mode"
+    marker.write_text("smtp_only")
+    monkeypatch.setattr(drv_module, "CONFIGURE_SCRIPT", marker)
+    monkeypatch.setattr(drv_module, "MODE_FILE", marker)
+    monkeypatch.setattr(mailbox, "STATE", tmp_path)
+    snapshot = tmp_path / "target.json"
+    snapshot.write_text("existing")
+    instance = drv_module.MailInstance(
+        uuid=uuid4(),
+        name="mail-test",
+        domain="example.test",
+        accounts={name: {"password_hash": "$6$fixture"} for name in names},
+    )
+    with pytest.raises(ValueError, match="SMTP login"):
+        instance.dump_to_dp()
+    assert snapshot.read_text() == "existing"

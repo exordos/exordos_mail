@@ -108,6 +108,21 @@ class MailInstanceBuilder(PaaSBuilder):
             return
         if nodeset.status != MailStatus.ACTIVE.value:
             return
+        # The old VM can still report ACTIVE and a valid DKIM key while
+        # Core is preparing or retrying replacement of the root disk.
+        spec = nodeset.disk_spec
+        root_image = next(
+            (
+                disk.get("image")
+                for disk in getattr(spec, "disks", ())
+                if disk.get("label") == "root"
+            ),
+            getattr(spec, "image", None),
+        )
+        if root_image != instance.version.image:
+            if instance.status != MailStatus.ERROR.value:
+                instance.status = MailStatus.IN_PROGRESS.value
+            return
         for actual in paas_collection.actuals():
             if actual is None:
                 continue
@@ -117,7 +132,8 @@ class MailInstanceBuilder(PaaSBuilder):
                 if (
                     observed_status == MailStatus.ACTIVE.value
                     and instance.version.supports_mailbox
-                    and not pubkey
+                    # A cached Exim report may have both ACTIVE and a DKIM key.
+                    and (not pubkey or not getattr(actual, "unified_ready", False))
                 ):
                     if instance.status == MailStatus.ACTIVE.value:
                         instance.status = MailStatus.IN_PROGRESS.value

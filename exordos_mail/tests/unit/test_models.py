@@ -178,6 +178,10 @@ class TestMailbox:
         assert stale.active is False
         assert stale.aliases == ["support"]
 
+        stale.owner_user_uuid = uuid.uuid4()
+        with pytest.raises(models.MailValidationError, match="owner"):
+            stale._prepare_save(session=None)
+
 
 class TestMailAccount:
     def test_tablename(self) -> None:
@@ -238,6 +242,9 @@ class TestMailAccount:
         monkeypatch.setattr(
             models.orm.SQLStorableMixin, "update", lambda *args, **kwargs: None
         )
+        monkeypatch.setattr(
+            models.MailInstance, "get_accounts", lambda *a, **kw: [current]
+        )
         stale.password = "new-password"
 
         stale.update()
@@ -262,7 +269,12 @@ def test_new_image_reports_active_with_dkim_identity(
     monkeypatch.setattr(
         models.MailInstance,
         "get_actual_nodeset",
-        lambda self: SimpleNamespace(status="ACTIVE"),
+        lambda self: SimpleNamespace(
+            status="ACTIVE",
+            disk_spec=SimpleNamespace(
+                disks=[{"label": "root", "image": self.version.image}]
+            ),
+        ),
         raising=False,
     )
     actual = SimpleNamespace(mode="smtp_only", status="ACTIVE", dkim_public_key="")
@@ -274,13 +286,16 @@ def test_new_image_reports_active_with_dkim_identity(
 
     actual.dkim_public_key = "v=DKIM1; k=rsa; p=fixture"
     actual.dkim_selector = "platform"
+    actual.unified_ready = True
     MailInstanceBuilder._sync_from_actuals(None, instance, collection)
     assert instance.status == "ACTIVE"
     assert instance.dkim_public_key == actual.dkim_public_key
     assert instance.dkim_selector == actual.dkim_selector
 
 
-def test_root_upgrade_waits_for_data_plane_preparation() -> None:
+def test_root_upgrade_waits_for_data_plane_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     instance = _account("secret").instance
     instance = infra_models.MailInstance.restore(
         **{name: prop.value for name, prop in instance.properties.items()}
@@ -304,6 +319,19 @@ def test_root_upgrade_waits_for_data_plane_preparation() -> None:
     )
     nodeset_pair = InfraResourcePair(target, actual)
 
+    accounts = [
+        SimpleNamespace(username=name, password_hash="$6$fixture")
+        for name in ("Alice", "alice")
+    ]
+    monkeypatch.setattr(
+        infra_models.MailInstance, "get_accounts", lambda *a, **kw: accounts
+    )
+    with pytest.raises(models.MailValidationError, match="Duplicate SMTP"):
+        CoreInfraBuilder.actualize_infra(
+            builder, instance, InfraCollection((nodeset_pair,))
+        )
+    assert target.disk_spec.disks[0]["image"] == old_image
+    accounts.pop()
     waiting = CoreInfraBuilder.actualize_infra(
         builder, instance, InfraCollection((nodeset_pair,))
     )
@@ -318,6 +346,28 @@ def test_root_upgrade_waits_for_data_plane_preparation() -> None:
     assert "import_keys /etc/exim4 /persist/mail" in check.body.content
 
     reported = instance.create_upgrade_check(node, project)
+    assert instance.status == "IN_PROGRESS"
+    reported.status = "ERROR"
+    retry = CoreInfraBuilder.actualize_infra(
+        builder,
+        instance,
+        InfraCollection((nodeset_pair, InfraResourcePair(check, reported))),
+    )
+    assert instance.status == "ERROR"
+    assert target.disk_spec.disks[0]["image"] == old_image
+    assert any(item.uuid == check.uuid for item in retry)
+
+    monkeypatch.setattr(
+        infra_models.MailInstance, "get_actual_nodeset", lambda _: actual, raising=False
+    )
+    instance.ipsv4 = ["198.51.100.25"]
+    old_agent = SimpleNamespace(
+        mode="smtp_only", status="ACTIVE", dkim_public_key="old"
+    )
+    collection = SimpleNamespace(actuals=lambda: (old_agent,))
+    MailInstanceBuilder._sync_from_actuals(None, instance, collection)
+    assert instance.status == "ERROR"
+
     reported.status = "ACTIVE"
     CoreInfraBuilder.actualize_infra(
         builder,
@@ -325,3 +375,26 @@ def test_root_upgrade_waits_for_data_plane_preparation() -> None:
         InfraCollection((nodeset_pair, InfraResourcePair(check, reported))),
     )
     assert target.disk_spec.disks[0]["image"] == instance.version.image
+    assert instance.status == "IN_PROGRESS"
+    MailInstanceBuilder._sync_from_actuals(None, instance, collection)
+    assert instance.status == "IN_PROGRESS"
+
+    actual.disk_spec = target.disk_spec
+    actual.status = "ERROR"
+    CoreInfraBuilder.actualize_infra(
+        builder, instance, InfraCollection((nodeset_pair,))
+    )
+    assert instance.status == "ERROR"
+    MailInstanceBuilder._sync_from_actuals(None, instance, collection)
+    assert instance.status == "ERROR"
+
+    actual.status = "ACTIVE"
+    MailInstanceBuilder._sync_from_actuals(None, instance, collection)
+    assert instance.status == "ERROR"
+    new_agent = SimpleNamespace(
+        mode="smtp_only", status="ACTIVE", dkim_public_key="new", unified_ready=True
+    )
+    MailInstanceBuilder._sync_from_actuals(
+        None, instance, SimpleNamespace(actuals=lambda: (new_agent,))
+    )
+    assert instance.status == "ACTIVE"

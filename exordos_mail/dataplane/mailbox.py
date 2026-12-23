@@ -14,7 +14,7 @@ from pathlib import Path
 
 STATE = Path("/persist/mail/control")
 CALENDAR_USER = "calendar-scheduler"
-TARGET_FORMAT = 2
+TARGET_FORMAT = 3
 PROVISION_USER = "exordos-provisioner"
 LOCAL_PART = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 CRYPT_HASH = re.compile(r"\$[A-Za-z0-9$./=,_-]+\Z")
@@ -119,34 +119,37 @@ def apply(domain: str, accounts: dict, mailboxes: dict) -> None:
     if calendar_senders:
         allowed_senders[CALENDAR_USER] = " : ".join(calendar_senders)
 
-    # Publish the Postfix lookup last, after the authentication files. The map
-    # consists of a single database, so aliases and the catch-all switch together.
-    write_atomic(
-        STATE / "imap.passwd",
-        "".join(
-            f"{name}:{password}\n"
-            for name, password in sorted(imap_credentials.items())
-        ),
-        0o600,
-    )
-    _ensure_inboxes(mailboxes)
-    write_atomic(
-        STATE / "tx.passwd",
-        "".join(
-            f"{name}:{password}\n" for name, password in sorted(credentials.items())
-        ),
-        group="dovecot",
-    )
-    write_atomic(
-        STATE / "senders",
-        "".join(
-            f"{name}:{senders}\n" for name, senders in sorted(allowed_senders.items())
-        ),
-        group="exordos-mail-sign",
-    )
+    # Build the map before changing any live credentials or sender permissions.
+    # Publish it last so a newly routable recipient already has an inbox.
     with tempfile.TemporaryDirectory(dir=STATE) as directory:
         staged = Path(directory) / "recipients"
         staged.write_text(_lookup(recipients))
         staged.chmod(0o644)
         subprocess.run(["postmap", f"hash:{staged}"], check=True, timeout=10)
+        if not Path(f"{staged}.db").stat().st_size:
+            raise ValueError("Empty recipient map")
+        write_atomic(
+            STATE / "imap.passwd",
+            "".join(
+                f"{name}:{password}\n"
+                for name, password in sorted(imap_credentials.items())
+            ),
+            0o600,
+        )
+        _ensure_inboxes(mailboxes)
+        write_atomic(
+            STATE / "tx.passwd",
+            "".join(
+                f"{name}:{password}\n" for name, password in sorted(credentials.items())
+            ),
+            group="dovecot",
+        )
+        write_atomic(
+            STATE / "senders",
+            "".join(
+                f"{name}:{senders}\n"
+                for name, senders in sorted(allowed_senders.items())
+            ),
+            group="exordos-mail-sign",
+        )
         os.replace(f"{staged}.db", STATE / "recipients.db")

@@ -47,11 +47,46 @@ no_active_exim() {
     done
 }
 
-prepare_root() {
-    local unit count guard binary held_binary created_guard=false was_running=false moved_binary=false
+# Only an operator can confirm that Core withdrew the replacement and
+# fenced any other root. This operation never starts a service.
+unblock_root() {
+    local service
+    if [[ "${1:-}" != --replacement-cancelled ]] ||
+        compgen -G '/run/exordos-mail-upgrade-*' >/dev/null ||
+        [[ -e /persist/mail/tx/postfix ]]; then
+        echo 'Withdraw the Core check and fence the replacement first' >&2
+        return 1
+    fi
+    for service in "$unit" postfix.service exordos-mail-rx.service exordos-mail-tx.service; do
+        if systemctl is-active --quiet "$service"; then
+            echo "Refusing to unblock while $service is running" >&2
+            return 1
+        else
+            case "$?" in
+                3|4) ;;  # inactive or absent
+                *) echo "Cannot confirm state of $service" >&2; return 1 ;;
+            esac
+        fi
+    done
+    # Only remove the exact guard written by prepare-root.
+    [[ -f "$guard" ]] && cmp -s "$guard" <(printf '[Unit]\nConditionPathExists=!%s\n' "$guard") || return 1
+    if [[ -e "$held_binary" ]]; then
+        [[ ! -e "$binary" ]] || return 1
+        mv -T -- "$held_binary" "$binary"
+    fi
+    [[ -x "$binary" ]] || return 1
+    unlink "$guard"
+    systemctl daemon-reload
+}
+
+manage_root() {
+    local unit count guard binary held_binary
     local -a exim
     mountpoint -q /persist
-    if [[ -f /usr/local/share/exordos-mail/postfix-tx.cf ]]; then return; fi
+    if [[ -f /usr/local/share/exordos-mail/postfix-tx.cf ]]; then
+        [[ "$1" == prepare-root ]] || return 1
+        return 0
+    fi
     exec 8>/run/lock/exordos-mail-legacy-upgrade.lock
     flock 8
     if [[ -x /usr/sbin/exim4 || -x /usr/sbin/.exordos-mail-upgrade/exim4 ]]; then
@@ -68,6 +103,11 @@ prepare_root() {
     fi
 
     held_binary="${binary%/*}/.exordos-mail-upgrade/exim4"
+    guard="/etc/systemd/system/$unit.d/90-exordos-postfix-upgrade.conf"
+    if [[ "$1" == unblock-root ]]; then
+        unblock_root "${2:-}"
+        return
+    fi
     if [[ ! -e "$binary" ]]; then exim[0]=$held_binary; fi
     import_keys /etc/exim4 /persist/mail
     count=$("${exim[@]}" -bpc)
@@ -78,38 +118,31 @@ prepare_root() {
     fi
     # The hypervisor can restart the VM as soon as the agent reports readiness.
     sync -f /persist/mail
-    if systemctl is-active --quiet "$unit"; then was_running=true; fi
-    guard="/etc/systemd/system/$unit.d/90-exordos-postfix-upgrade.conf"
+    # Prepare the private directory before changing the service or its guard.
+    install -d -o root -g root -m 0700 "${held_binary%/*}"
     if [[ ! -e "$guard" ]]; then
         install -d -m 0755 "${guard%/*}"
         printf '[Unit]\nConditionPathExists=!%s\n' "$guard" >"$guard"
-        created_guard=true
     fi
-    if systemctl daemon-reload && systemctl stop "$unit"; then
-        # Disable local sendmail injection until Core replaces the root.
-        if [[ "${exim[0]}" != "$held_binary" ]] &&
-            install -d -o root -g root -m 0700 "${held_binary%/*}" &&
-            mv -T -- "$binary" "$held_binary"; then
-            moved_binary=true
-            exim[0]=$held_binary
-        fi
-        if [[ "${exim[0]}" == "$held_binary" ]] &&
-            no_active_exim "$held_binary" && count=$("${exim[@]}" -bpc) && [[ "$count" == 0 ]]; then
-            return
-        fi
+    systemctl daemon-reload
+    # Block local sendmail before stopping the daemon, including on retries.
+    if [[ "${exim[0]}" != "$held_binary" ]]; then
+        [[ ! -e "$held_binary" ]] || return 1
+        mv -T -- "$binary" "$held_binary"
+        exim[0]=$held_binary
     fi
-    # A client may have queued mail between the first check and the stop.
-    if [[ "$moved_binary" == true ]]; then mv -T -- "$held_binary" "$binary"; fi
-    if [[ "$created_guard" == true ]]; then
-        unlink "$guard"
-        systemctl daemon-reload
-        if [[ "$was_running" == true ]]; then systemctl start "$unit"; fi
+    if systemctl stop "$unit" && no_active_exim "$held_binary" &&
+        count=$("${exim[@]}" -bpc) && [[ "$count" == 0 ]]; then
+        return 0
     fi
+    # Leave submission blocked even if the last queue check failed.
+    # A platform retry can drain the queue with the held executable.
+    echo 'Exim preparation failed after installing the upgrade guard' >&2
     return 1
 }
 
 case "${1:-}" in
     import) import_keys "$2" "$3" ;;
-    prepare-root) prepare_root ;;
-    *) printf 'Usage: %s import SOURCE STATE | prepare-root\n' "$0" >&2; exit 2 ;;
+    prepare-root|unblock-root) manage_root "$@" ;;
+    *) printf 'Usage: %s import SOURCE STATE | prepare-root | unblock-root --replacement-cancelled\n' "$0" >&2; exit 2 ;;
 esac

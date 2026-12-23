@@ -82,6 +82,34 @@ must be unique among the instance's mailboxes and SMTP accounts. The
 server computes the read-only `address` and `status`. Send a new
 `password` to change it. Omit `password` on other updates.
 
-Update `owner_user_uuid`, `aliases` or `active` on the mailbox resource.
+Use PUT to change `aliases` or `active`. Ownership requires a separate action.
 An inactive mailbox retains its contents and continues to receive
 mail. It loses SMTP, IMAP and CalDAV login access once reconciled.
+
+## Administrative mailbox transfer
+
+`POST /v1/types/mail/instances/{instance_uuid}/mailboxes/{mailbox_uuid}/actions/transfer/invoke`
+
+The mailbox, archive, calendars, aliases and active flag stay in place.
+Use a token scoped to the mailbox project with instance and mailbox read
+permissions, `exordos_mail.mailbox.transfer` and Core role binding read
+access. The recipient must have a direct role binding in this project.
+An unavailable membership check blocks transfer. Ordinary PUT cannot
+change the owner. The element grants transfer to the MetaPaaS project owner.
+
+The administrator supplies a different password by default. Send it over
+HTTPS and share it with the recipient through a secure channel. The API
+does not return credentials.
+
+```json
+{"owner_user_uuid":"NEW_USER_UUID","password":"NEW_GENERATED_PASSWORD"}
+```
+
+Wait for the mailbox to reach `ACTIVE` before relying on the new login.
+The old password works until reconciliation. Existing sessions can remain
+open. For immediate isolation, disable access and terminate sessions first.
+
+**Warning.** To retain the password, omit `password` and explicitly set
+`"keep_password": true`. Anyone who knows the old password retains access
+to the archive and future mail while the mailbox is enabled. The response
+includes a warning. A string such as `"true"` is invalid.

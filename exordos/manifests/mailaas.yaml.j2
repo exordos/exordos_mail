@@ -49,6 +49,8 @@ resources:
       name: "exordos_mail.mailbox.create"
     mailbox_read:
       name: "exordos_mail.mailbox.read"
+    mailbox_transfer:
+      name: "exordos_mail.mailbox.transfer"
     mailbox_update:
       name: "exordos_mail.mailbox.update"
 
@@ -99,6 +101,10 @@ resources:
     mailbox_read_binding:
       role: "726f6c65-0000-0000-0000-000000000002"
       permission: $core.iam.permissions.$mailbox_read:uuid
+      project_id: "4d657461-0000-0000-0000-000000000002"
+    mailbox_transfer_binding:
+      role: "726f6c65-0000-0000-0000-000000000002"
+      permission: $core.iam.permissions.$mailbox_transfer:uuid
       project_id: "4d657461-0000-0000-0000-000000000002"
     mailbox_update_binding:
       role: "726f6c65-0000-0000-0000-000000000002"

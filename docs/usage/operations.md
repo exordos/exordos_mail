@@ -124,3 +124,24 @@ the existing trust entries on MX nodes and clients. The preparation
 command keeps the certificates currently served by RX and TX. After the
 update, verify the new chain and remove legacy trust entries after the
 old certificates leave service.
+
+## Release the old Exim root after cancellation
+
+A busy queue before shutdown keeps Exim online to drain it. A failure
+after shutdown leaves the systemd guard in place. Core can retry the
+check using the held executable. The hook never starts Exim.
+
+For a cancelled replacement only, withdraw the upgrade check in Core,
+wait for outstanding jobs to finish and isolate any replacement VM.
+Verify that the original VM alone owns the data volume and SMTP addresses.
+On the original root, run this release's script as root.
+
+```bash
+bash exordos_mail/dataplane/legacy_keys.sh unblock-root --replacement-cancelled
+```
+
+This returns the executable, including local sendmail submission, and
+removes the upgrade guard. It does not start the service or mark Mail ready.
+Normal platform configuration can start Exim again. Check the queue and
+SMTP before returning traffic. Never remove an existing Postfix queue
+to bypass the check.
