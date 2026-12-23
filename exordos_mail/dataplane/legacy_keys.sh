@@ -118,21 +118,22 @@ manage_root() {
     fi
     # The hypervisor can restart the VM as soon as the agent reports readiness.
     sync -f /persist/mail
+    # Prepare the private directory before changing the service or its guard.
+    install -d -o root -g root -m 0700 "${held_binary%/*}"
     if [[ ! -e "$guard" ]]; then
         install -d -m 0755 "${guard%/*}"
         printf '[Unit]\nConditionPathExists=!%s\n' "$guard" >"$guard"
     fi
-    if systemctl daemon-reload && systemctl stop "$unit"; then
-        # Disable local sendmail injection until Core replaces the root.
-        if [[ "${exim[0]}" != "$held_binary" ]] &&
-            install -d -o root -g root -m 0700 "${held_binary%/*}" &&
-            mv -T -- "$binary" "$held_binary"; then
-            exim[0]=$held_binary
-        fi
-        if [[ "${exim[0]}" == "$held_binary" ]] &&
-            no_active_exim "$held_binary" && count=$("${exim[@]}" -bpc) && [[ "$count" == 0 ]]; then
-            return
-        fi
+    systemctl daemon-reload
+    # Block local sendmail before stopping the daemon, including on retries.
+    if [[ "${exim[0]}" != "$held_binary" ]]; then
+        [[ ! -e "$held_binary" ]] || return 1
+        mv -T -- "$binary" "$held_binary"
+        exim[0]=$held_binary
+    fi
+    if systemctl stop "$unit" && no_active_exim "$held_binary" &&
+        count=$("${exim[@]}" -bpc) && [[ "$count" == 0 ]]; then
+        return 0
     fi
     # Leave submission blocked even if the last queue check failed.
     # A platform retry can drain the queue with the held executable.
